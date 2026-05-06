@@ -1,0 +1,172 @@
+use methods::{LNES_GUEST_ELF, LNES_GUEST_ID};
+use risc0_zkvm::{default_prover, ExecutorEnv, Receipt};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::ops::AddAssign;
+use std::path::PathBuf;
+
+#[derive(Serialize, Deserialize, Clone)]
+struct ExergyBlock {
+    height: u32,
+    ambient_heat: u32,
+    miner_address: String,
+    reward: u64,
+    state_hash: [u8; 32],
+    receipt: Receipt,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct LedgerState {
+    balances: HashMap<String, u64>,
+}
+
+impl LedgerState {
+    fn new() -> Self {
+        if let Ok(data) = fs::read_to_string("ledger_state.json") {
+            if let Ok(balances) = serde_json::from_str(&data) {
+                return LedgerState { balances };
+            }
+        }
+        LedgerState { balances: HashMap::new() }
+    }
+    
+    fn credit(&mut self, address: &str, amount: u64) {
+        self.balances.entry(address.to_string()).or_insert(0).add_assign(amount);
+        let _ = fs::write("ledger_state.json", serde_json::to_string_pretty(&self.balances).unwrap());
+    }
+}
+
+fn read_cpu_temp() -> u32 {
+    fs::read_to_string("/sys/class/thermal/thermal_zone0/temp")
+        .unwrap_or_else(|_| "45000".to_string())
+        .trim().parse().unwrap_or(45000)
+}
+
+fn generate_wallet_address() -> String {
+    if let Ok(existing) = env::var("EXERGYNET_NODE_ID") {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+
+    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let dir = PathBuf::from(home).join(".exergynet");
+    let wallet_path = dir.join("node_wallet.txt");
+
+    let _ = fs::create_dir_all(&dir);
+
+    if let Ok(existing) = fs::read_to_string(&wallet_path) {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let mut hasher = Sha256::new();
+    hasher.update(now.as_nanos().to_be_bytes());
+    let node_id = format!("EXG_{}", hex::encode(&hasher.finalize()[0..8]));
+
+    let _ = fs::write(&wallet_path, format!("{}\n", node_id));
+
+    node_id
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let bind_port = if args.len() > 1 { &args[1] } else { "8001" };
+    let peer_addr = if args.len() > 2 { Some(args[2].clone()) } else { None };
+
+    println!("\n==================================================");
+    println!(" [LNES-09] EXERGONIC DAG: ASYNCHRONOUS CONSENSUS ");
+    println!("==================================================\n");
+
+    let wallet_address = generate_wallet_address();
+    println!("[IDENTITY] Node Wallet: {}", wallet_address);
+
+    let ledger = Arc::new(Mutex::new(LedgerState::new()));
+    let latest_height = Arc::new(Mutex::new(0));
+
+    // THREAD 1: THE DAG INGESTION MEMBRANE
+    let listener = TcpListener::bind(format!("0.0.0.0:{}", bind_port)).unwrap();
+    println!("[NETWORK] Membrane bound and listening on port: {}", bind_port);
+
+    let ledger_clone = Arc::clone(&ledger);
+    
+    thread::spawn(move || {
+        let mut known_hashes = HashSet::new();
+        for stream in listener.incoming() {
+            if let Ok(mut stream) = stream {
+                let mut buffer = Vec::new();
+                stream.read_to_end(&mut buffer).unwrap_or(0);
+                if let Ok(block) = bincode::deserialize::<ExergyBlock>(&buffer) {
+                    // Check if we have ingested this specific truth before
+                    if !known_hashes.contains(&block.state_hash) {
+                        known_hashes.insert(block.state_hash);
+                        
+                        // PHYSICAL VERIFICATION
+                        if block.receipt.verify(LNES_GUEST_ID).is_ok() {
+                            println!("\n[>>> TCP INGEST] Foreign STARK Verified. Hash: {}...", hex::encode(block.state_hash)[0..16].to_string());
+                            let mut gl = ledger_clone.lock().unwrap();
+                            gl.credit(&block.miner_address, block.reward);
+                            
+                            println!("  [=] GLOBAL TREASURY STATE UPDATED:");
+                            for (addr, bal) in gl.balances.iter() { println!("      {}: {} $EXG", addr, bal); }
+                        } else {
+                            println!("  [-] ZK-STARK FRACTURE. Foreign block rejected.");
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    // THREAD 2: THE FORGE (LOCAL ENTROPY COMPRESSION)
+    let prover = default_prover();
+    let mut prev_hash =[0u8; 32];
+    
+    loop {
+        let mut ch = latest_height.lock().unwrap();
+        *ch += 1;
+        let my_height = *ch;
+        drop(ch);
+
+        println!("\n[FORGE] Compressing Local Entropy for Block {}...", my_height);
+        let heat = read_cpu_temp();
+        let env = ExecutorEnv::builder().write(&heat).unwrap().write(&prev_hash).unwrap().build().unwrap();
+        
+        let receipt = prover.prove(env, LNES_GUEST_ELF).unwrap().receipt;
+        
+        let mut hasher = Sha256::new();
+        hasher.update(&receipt.journal.bytes);
+        prev_hash = hasher.finalize().into();
+
+        let reward = (heat / 1000) as u64;
+        
+        println!("[!!!] BLOCK {} SEALED. Hash: {}...", my_height, hex::encode(prev_hash)[0..16].to_string());
+        println!("[!!!] MINED {} $EXG. Syncing to disk...", reward);
+
+        ledger.lock().unwrap().credit(&wallet_address, reward);
+
+        // MEMBRANE RADIATOR (TCP BROADCAST)
+        if let Some(ref peer) = peer_addr {
+            if let Ok(mut stream) = TcpStream::connect(peer) {
+                let block = ExergyBlock { height: my_height, ambient_heat: heat, miner_address: wallet_address.clone(), reward, state_hash: prev_hash, receipt };
+                if let Ok(encoded) = bincode::serialize(&block) {
+                    let _ = stream.write_all(&encoded);
+                    println!("[MEMBRANE] Physics Radiated to Peer: {}", peer);
+                }
+            }
+        }
+        thread::sleep(Duration::from_secs(10));
+    }
+}
